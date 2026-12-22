@@ -1,233 +1,175 @@
-# Image réelle vs image générée : détection par CNN et transfer learning
+# Real or AI-generated image? Detection with a CNN and transfer learning
 
-Projet du cours ESILV « Neural Networks & Deep Learning ». Ce fichier résume tout le cadrage du projet : le sujet, les choix verrouillés, ce que la recherche préalable a appris, et la suite. Le notebook n'est pas encore écrit : il se codera à partir de ce document.
+Can a CNN tell a real photo from an AI-generated image, **even when the image comes from a generator it has never seen**? This project fine-tunes a ResNet50 to answer that question, with a preprocessing pipeline designed to stop the model from cheating on file format or image size.
 
----
+*Course project, Neural Networks & Deep Learning, ESILV (2026–2027).*
 
-## 1. Le sujet
+**Team:** Thierno Diallo (team lead) · Joe Vaseekaran · Lisandru Zuccarelli · Noé Payan
 
-- **Tâche** : classer une image en **image réelle** (photo d'une scène qui existe, prise avec un appareil photo ou un téléphone) ou en **image générée** (entièrement produite par un modèle d'IA : Stable Diffusion, Midjourney, GAN…).
-- **Objectif** : reconnaître une image générée **quel que soit le générateur**, y compris un générateur que le modèle n'a jamais vu à l'entraînement.
-- **Contraintes du cours** : CNN et transfer learning obligatoires. On peut ajouter d'autres techniques, mais jamais remplacer le CNN (pas de Vision Transformer à la place).
-- **Framework** : TensorFlow / Keras.
-- **Calcul** : GPU gratuits de Google Colab ou Kaggle.
-- **Livrables** : un notebook, une présentation PowerPoint, un oral.
+## Key results
 
-### Vocabulaire
+| | |
+| --- | --- |
+| AUC on two generators never seen in training (Midjourney + BigGAN) | **0.98** |
+| BigGAN images detected (never seen) | **94%** |
+| Midjourney images detected (never seen) | **85%** |
+| Real photos wrongly flagged after JPEG compression or slight blur | from **~40%** down to **~15%** thanks to data augmentation |
 
-| Terme | Sens |
-|---|---|
-| **Image réelle** | Photo prise par une personne avec un appareil photo ou un téléphone. Éviter « image humaine » : un dessin fait à la main n'en est pas une. |
-| **Image générée** | Image entièrement produite par un modèle d'IA, quel qu'il soit. Éviter « fake » : ça évoque les deepfakes et les retouches, hors sujet ici. |
-| **Générateur** | Le modèle d'IA qui a produit une image générée (ex. Stable Diffusion 1.5, Midjourney v5). |
-| **Générateur mis de côté** | Générateur dont aucune image n'est vue à l'entraînement. On s'en sert uniquement pour tester la généralisation (ici Midjourney et BigGAN). |
+📄 [Full report](docs/rapport_projet_en.docx) · 📊 [Slides](docs/presentation_en.pptx) · 📓 [Executed notebook](notebooks/real-vs-generated_executed2_en.ipynb)
 
-### Hors périmètre
+## Contents
 
-- Un CNN entraîné from scratch pour comparer : l'intérêt du transfer learning se justifie à l'oral (gain de temps, meilleure précision) sans expérience dédiée.
-- Remplacer le CNN par un ViT ou CLIP : interdit par le sujet.
-- Les deepfakes, images retouchées ou montages : seules les images entièrement générées comptent.
-- L'art et les dessins faits à la main : la classe réelle ne contient que des photos.
-- Un jeu de test au contenu plus varié (Extended Synthbuster) : on s'en tient à GenImage seul.
+- [The problem](#the-problem)
+- [The trap: format and size biases](#the-trap-format-and-size-biases)
+- [Dataset](#dataset)
+- [Method](#method)
+- [Results](#results)
+- [Limitations and next steps](#limitations-and-next-steps)
+- [Getting started](#getting-started)
+- [Repository structure](#repository-structure)
+- [References](#references)
 
----
+## The problem
 
-## 2. Ce que la recherche préalable a appris
+- **Task:** classify an image as **real** (a photo taken with a camera or a phone) or **generated** (entirely produced by an AI model such as Stable Diffusion, Midjourney or a GAN).
+- **Goal:** recognise a generated image **whatever the generator**, including one that was never seen in training.
+- **Course constraints:** CNN and transfer learning, with TensorFlow / Keras, on free Colab or Kaggle GPUs.
+- **Out of scope:** deepfakes, retouched images, drawings and Vision Transformers.
 
-### Le piège principal : les biais de format et de taille
+| Term | Meaning |
+| --- | --- |
+| **Generator** | The AI model that produced a generated image (e.g. Stable Diffusion 1.5) |
+| **Held-out generator** | A generator with no image in the training set, used only to test generalisation (here Midjourney and BigGAN) |
 
-GenImage est le dataset de référence pour cette tâche, mais il contient un piège bien documenté (Grommelt et al., *Fake or JPEG?*, arXiv 2403.17608) :
+## The trap: format and size biases
 
-- Les **images réelles** sont des JPEG d'ImageNet (qualité ~96) de tailles variables. Les **images générées** sont des PNG non compressés, à une taille fixe par générateur.
-- Un modèle apprend alors « **JPEG = réel** » au lieu d'apprendre « photo = réel ». Exemple : un ResNet50 entraîné sur GenImage classe correctement 80 % de photos réelles en PNG… et 100 % des mêmes photos une fois converties en JPEG.
-- Le modèle apprend aussi la **taille** et les **traces de redimensionnement**. Redimensionner tout le monde à la même taille ne suffit pas : chaque classe est agrandie ou réduite d'un facteur différent, et ces différences laissent des traces exploitables (Rajan et al., arXiv 2410.11835).
-- Corriger ces biais fait gagner **environ 11 points** de précision sur des générateurs jamais vus (ResNet50 : de 71,7 % à 82,7 %).
+GenImage is the reference dataset for this task, but it contains a well-documented trap:
 
-### Les datasets étudiés
+- **Format.** Real images are JPEG files, while generated images are uncompressed PNG files. A model can learn "JPEG = real" instead of "photo = real" ([Grommelt et al.](https://arxiv.org/abs/2403.17608)).
+- **Size.** Each generator has a fixed image size. Resizing everything to the same dimensions is not enough, because each class is then scaled by a different factor and this leaves usable traces ([Rajan et al.](https://arxiv.org/abs/2410.11835)).
 
-| Dataset | Verdict |
-|---|---|
-| **GenImage** complet (NeurIPS 2023) | Environ 500 Go, 8 générateurs. Trop gros pour Kaggle ou Colab en entier. |
-| **unbiased-tiny-genimage** (Kaggle) | **Retenu.** 2,5 Go, déjà débiaisé côté format : tout est en JPEG qualité 96. |
-| tiny-genimage (Kaggle, 8,4 Go) | Pas débiaisé, il faudrait le faire nous-mêmes. |
-| Extended Synthbuster (Kaggle, 5,2 Go) | Contenu varié (paysages, personnes) face à FLUX et SD 3.5. Envisagé comme jeu de test complémentaire, finalement écarté. |
-| OpenFake | Seule option variée pour l'entraînement, mais à construire et débiaiser soi-même. Trop risqué. |
-| WildRF, Chameleon, DRCT-2M, ELSA D3, Semi-Truths, ImagiNet, COCO_AI, Community Forensics | Écartés : biais de format, accès restreint, pas sur Kaggle, images retouchées ou taille énorme. |
+In the literature, fixing these biases improves accuracy on unseen generators by about 11 points (ResNet50: from 71.7% to 82.7%). Preprocessing therefore matters more than the choice of backbone.
 
-### Les backbones CNN
+## Dataset
 
-- Dans `keras.applications`, les candidats sérieux sont ResNet50 (la référence de la littérature, Wang et al. 2020), EfficientNetB0 / V2B0 et ConvNeXtTiny.
-- **Le prétraitement compte plus que le choix du backbone** : sur GenImage, changer de backbone rapporte moins que de supprimer les biais.
-- Coût estimé : sur un GPU T4 en précision mixte, une epoch de 10 000 images prend entre 30 secondes et 2 minutes avec ResNet50. Kaggle offre 30 h de GPU par semaine et des sessions de 12 h. Le calcul n'est pas un problème.
+We use [unbiased-tiny-genimage](https://www.kaggle.com/datasets/cartografia/unbiased-tiny-genimage) (Kaggle, 2.5 GB, CC BY-NC-SA 4.0), a reduced version of GenImage in which every image is already a JPEG of quality 96.
 
-Les notes détaillées, avec toutes les sources, sont dans [.scratch/real-vs-generated/research/](.scratch/real-vs-generated/research/). Celles des biais de format et des backbones sont sur les branches `research/02-biais-de-format` et `research/03-backbones-keras`.
+| Folder | Class | Images | Size |
+| --- | --- | --- | --- |
+| `Nature` | real (ImageNet) | 5,828 | ~450–500 px, variable |
+| `BigGAN` | generated | 2,500 | 128 × 128 |
+| `ADM`, `glide`, `VQDM` | generated | 2,500 each | 256 × 256 |
+| `stable_diffusion_v_1_5`, `wukong` | generated | 2,500 each | 512 × 512 |
+| `Midjourney` | generated | 2,500 | 1024 × 1024 |
 
----
+Both classes show the same ImageNet subjects (animals, objects), so the content does not give the class away.
 
-## 3. Les choix verrouillés
+## Method
 
-### Dataset : `cartografia/unbiased-tiny-genimage`
+### Two experiments, one model
 
-Lien : https://www.kaggle.com/datasets/cartografia/unbiased-tiny-genimage (licence CC BY-NC-SA 4.0, usage académique).
+Both experiments are balanced 50/50: all 5,828 real images, plus generated images sampled equally from each generator with a fixed seed.
 
-| Dossier | Classe | Images | Taille |
-|---|---|---|---|
-| `Nature` | réelle (ImageNet) | 5 828 | ~450–500 px, variable |
-| `BigGAN` | générée | 2 500 | 128 × 128 |
-| `ADM`, `glide`, `VQDM` | générée | 2 500 chacun | 256 × 256 |
-| `stable_diffusion_v_1_5`, `wukong` | générée | 2 500 chacun | 512 × 512 |
-| `Midjourney` | générée | 2 500 | 1024 × 1024 |
+| | "All generators" | "Held-out generators" |
+| --- | --- | --- |
+| Generators in training | all 7 | ADM, GLIDE, VQDM, SD 1.5, Wukong |
+| Generated images per generator | ~833 | ~1,165 |
+| Evaluation | standard test split | standard test split, plus all 2,500 Midjourney and 2,500 BigGAN images |
+| Question | How well does it work when every generator is known? | Does it recognise generators it has never seen? |
 
-Les deux classes montrent les mêmes sujets ImageNet (animaux, objets) : le contenu ne trahit donc pas la classe. Aucun split train/test n'est fourni.
+Midjourney and BigGAN are held out because they have the two extreme image sizes and belong to two different families: a recent commercial generator and a GAN.
 
-### Deux expériences, avec exactement le même modèle
+### Preprocessing without size bias
 
-Les deux sont **équilibrées 50/50**. On garde les 5 828 images réelles, et on sous-échantillonne les images générées à part égale par générateur, avec une graine fixe. Pas de pondération de la perte.
+![Preprocessing pipeline](docs/figures/rapport/preprocessing_pipeline_en.png)
 
-| | Expérience « tous générateurs » | Expérience « générateurs mis de côté » |
-|---|---|---|
-| Générateurs à l'entraînement | les 7 | ADM, GLIDE, VQDM, SD 1.5, Wukong |
-| Images générées par générateur | ~833 | ~1 165 |
-| Évaluation | split classique | split classique, plus test sur les 2 500 Midjourney et les 2 500 BigGAN |
-| Question posée | quel score quand tous les générateurs sont connus ? | le modèle reconnaît-il des générateurs jamais vus ? |
+1. **Decoding** to RGB pixels, which removes the metadata.
+2. **128 × 128 px crop at native resolution**, with no prior resizing: random in training, centred in validation and test.
+3. **Upscaling to 224 × 224 px** with the **same ×1.75 factor for every image**.
+4. **Normalisation** with the ResNet50 `preprocess_input` function.
 
-Pourquoi Midjourney et BigGAN sont mis de côté :
-- ce sont les deux tailles extrêmes ;
-- ils représentent deux familles différentes : un GAN, et un générateur commercial récent.
+In training only, both classes also receive a random Gaussian blur (p = 0.5, σ from 0 to 2) and a random JPEG recompression (p = 0.5, quality from 50 to 100). We added this augmentation after the first training run, which had learned "sharp = real".
 
-### Prétraitement : sans biais de taille
+### Model and training
 
-La même chaîne s'applique à toutes les images, dans les deux expériences :
+- **Backbone:** ResNet50 pre-trained on ImageNet.
+- **Head:** GlobalAveragePooling2D → Dropout(0.3) → Dense(1, sigmoid), with binary cross-entropy.
+- **Phase 1, frozen backbone:** Adam, learning rate 1e-3, up to 10 epochs.
+- **Phase 2, last block (`conv5`) unfrozen:** Adam, learning rate 1e-5, up to 30 epochs.
+- **Early stopping** in both phases (patience of 4 epochs, best weights restored).
+- Batch size of 64, mixed precision, BatchNorm in inference mode, fixed seed, no hyperparameter search.
 
-1. **Décodage** en pixels RGB. Les métadonnées disparaissent.
-2. **Crop de 128 × 128 px à résolution native**, sans redimensionnement préalable. Le crop est aléatoire à l'entraînement et centré en validation et en test. 128 px est la taille de BigGAN, la plus petite du dataset.
-3. **Agrandissement à 224 × 224 px**, avec le **même facteur ×1,75 pour toutes les images**. Aucune classe n'est donc déformée différemment des autres.
-4. **Normalisation** avec `keras.applications.resnet50.preprocess_input`.
+### Evaluation
 
-On ne recompresse rien de façon systématique : le dataset est déjà tout en JPEG qualité 96. Contrepartie acceptée : sur Midjourney (1024 px), le crop ne couvre qu'un petit morceau de l'image.
+- **Split:** 70 / 15 / 15 (train / validation / test), stratified by class and generator.
+- **Metrics:** accuracy, F1, ROC AUC, confusion matrix and detection rate per generator, with a decision threshold of 0.5.
+- **Two evaluation modes:** a single centred crop, and the average probability over a 3 × 3 grid of crops.
+- **Anti-shortcut checks:** scores per generator, and a perturbation test that applies the same JPEG compression or blur to both classes.
+- **Explainability:** Grad-CAM on `conv5_block3_out`.
 
-**Augmentation, ajoutée pour l'entraînement n° 2** (voir [docs/rapport_train1.md](docs/rapport_train1.md)) : à l'entraînement seulement, avant le crop, chaque image, réelle ou générée, reçoit au hasard un flou gaussien (probabilité 0,5, σ entre 0 et 2) et une recompression JPEG (probabilité 0,5, qualité entre 50 et 100). Le premier entraînement avait appris « net = réel » : ~40 % des vraies photos floutées ou recompressées étaient prises pour des images générées.
+## Results
 
-### Modèle et entraînement
+Final model (second training run, with augmentation):
 
-- **Backbone** : ResNet50 pré-entraîné sur ImageNet (`include_top=False`).
-- **Tête** : GlobalAveragePooling2D → Dropout(0,3) → Dense(1, sigmoïde). Perte : entropie croisée binaire.
-- **Phase 1**, backbone gelé : seule la tête apprend. Adam, lr = 1e-3, 10 epochs au maximum.
-- **Phase 2**, dégel du dernier bloc (`conv5`) : Adam, lr = 1e-5, 30 epochs au maximum.
-- **Arrêt anticipé sur les deux phases** : arrêt après 4 epochs sans amélioration de la perte de validation, avec restauration des poids de la meilleure epoch. (Entraînement n° 1 : 5 + 10 epochs, arrêt anticipé en phase 2 seulement.)
-- **Détails** :
-  - BatchNorm en mode inférence (`training=False`) ;
-  - batch de 64 ;
-  - précision mixte ;
-  - graine fixe.
-- **Budget** : pas de recherche d'hyperparamètres. Une exécution par expérience, soit **2 entraînements au total**. Les poids sont sauvegardés pour pouvoir réévaluer sans réentraîner.
+| Experiment → evaluated on | Images | Single crop: accuracy / F1 / AUC | 3 × 3 grid: accuracy / F1 / AUC |
+| --- | --- | --- | --- |
+| All generators → test | 1,748 | 0.929 / 0.927 / 0.981 | **0.945 / 0.943 / 0.987** |
+| Held-out generators → test | 1,748 | 0.936 / 0.935 / 0.984 | **0.947 / 0.945 / 0.991** |
+| Held-out generators → Midjourney + BigGAN (never seen) | 5,874 | **0.902 / 0.939** / 0.980 | 0.799 / 0.867 / **0.982** |
 
-### Évaluation
+The last test set is unbalanced (5,000 generated images for 874 real ones), so AUC and detection rates are more meaningful than accuracy there.
 
-- **Split** : 70 / 15 / 15 (train / validation / test), stratifié par classe et par générateur.
-- **Métriques** : accuracy, F1, AUC ROC, matrice de confusion, taux de détection par générateur. Seuil de décision : 0,5.
-- **Évaluation multi-crops (ajoutée pour l'entraînement n° 2)** : chaque image de test est aussi évaluée sur une grille de 3 × 3 crops de 128 px, à résolution native. La prédiction est la moyenne des 9 probabilités.
-  - Pourquoi : un seul crop ne voit que 1,6 % d'une image Midjourney (1024 px) et peut tomber sur une zone vide. La grille en voit 14 %.
-  - La procédure est la même pour toutes les images, donc pas de biais de taille.
-  - Les résultats sont donnés côte à côte : 1 crop centré et grille 3 × 3.
-  - Le test de perturbation et Grad-CAM restent sur 1 crop, pour rester comparables avec l'entraînement n° 1.
-- **Test sur générateurs mis de côté** : les 2 500 Midjourney et les 2 500 BigGAN, face aux images réelles du jeu de test (~875). On donne le taux de détection de chaque générateur et l'AUC.
-- **Tableau final** :
+**What we learned**
 
-| Modèle | Évalué sur |
-|---|---|
-| Expérience « tous générateurs » | son jeu de test |
-| Expérience « générateurs mis de côté » | son jeu de test |
-| Expérience « générateurs mis de côté » | Midjourney (jamais vu) |
-| Expérience « générateurs mis de côté » | BigGAN (jamais vu) |
+- **A high score can hide a shortcut.** The first run reached 95% accuracy, but about 40% of real photos were flagged as generated once slightly blurred or recompressed. Augmentation brought this down to about 15%, for a cost of about 2 accuracy points on clean images.
+- **The model generalises.** With a single crop, it detects 94% of BigGAN and 85% of Midjourney images without ever having seen these generators.
+- **Averaging several crops cuts both ways.** The 3 × 3 grid improves the standard tests, but detection of unseen Midjourney images drops from 85% to 60%, while the AUC stays at 0.98. The ranking is still good: the 0.5 threshold is no longer suitable.
 
-### Contrôles anti-triche
+Details are in the [full report](docs/rapport_projet_en.docx).
 
-Ces contrôles prouvent que le modèle n'a pas appris un raccourci. Ils ne demandent aucun entraînement supplémentaire.
+## Limitations and next steps
 
-- **Scores par générateur** : un générateur détecté à 100 % quand les autres plafonnent à 60 % serait suspect.
-- **Test de perturbation**, dans l'esprit du protocole BIAS-ID : on applique la même recompression JPEG ou un léger flou aux images de test **des deux classes**. On vérifie ensuite que les prédictions ne basculent pas toutes vers une classe.
+- **Strong blur still fools the model:** at σ = 2.5, beyond the training range, about half of the real photos are flagged as generated.
+- **A single crop sees very little of a large image:** 1.6% of a 1024 px Midjourney image. A plain or dark area may contain no usable clue.
+- **Limited content:** the dataset only covers ImageNet subjects.
 
-### Explicabilité : Grad-CAM
+Next steps, without retraining: choose the threshold on the validation set, aggregate the crops with the maximum instead of the mean, and report the AUC per generator.
 
-Sur le modèle de l'expérience « générateurs mis de côté », couche `conv5_block3_out`. Environ 8 exemples :
-- 2 images réelles ;
-- 2 images générées bien classées ;
-- 2 erreurs ;
-- 2 images Midjourney ou BigGAN.
+## Getting started
 
----
+Training needs a GPU, so the simplest option is to run [the notebook](notebooks/real_vs_generated.ipynb) (code comments in French) on Kaggle or Colab.
 
-## 4. Le notebook à écrire
+- **Kaggle:** add the `cartografia/unbiased-tiny-genimage` dataset ("Add Input"), enable a GPU and run all cells.
+- **Colab:** enable a GPU and run all cells. The dataset is downloaded with `kagglehub`. On free Colab (~12 GB of RAM), set `CACHE_DECODED_IMAGES = False` in section 4.
+- **Locally**, with [uv](https://docs.astral.sh/uv/) and Python 3.13+:
 
-### Règles de rédaction
+```bash
+git clone https://github.com/diallothierno0223/nn_and_deep_learning_project_esilv.git
+cd nn_and_deep_learning_project_esilv
+uv sync
+```
 
-1. Le notebook s'exécute **tel quel sur Colab ou Kaggle**, de haut en bas, sans manipulation manuelle.
-2. En tête, dans cet ordre : **toutes les installations** de packages, puis **tous les imports**, puis **tous les téléchargements** (dataset, poids).
-3. Chaque section de code est précédée d'une **cellule markdown avec un titre**.
-4. Chaque fonction a une **docstring**.
-5. Les lignes longues ou peu évidentes sont **commentées**.
+On Windows, TensorFlow only uses the GPU through WSL2.
 
-### Gestion des paquets
+**Quick check:** set the environment variable `SMOKE_TEST=1` to run a miniature version (60 images per folder, 1 epoch per phase, no pre-trained weights). It only checks that everything runs.
 
-- **En local**, les paquets s'installent avec **uv** (`uv add <paquet>`), dans l'environnement `.venv` à la racine du projet. Chaque dépendance est ainsi tracée dans `pyproject.toml` et `uv.lock`. Pas de `pip install` direct.
-- **Sur Colab ou Kaggle**, l'environnement local n'existe pas. La première cellule du notebook installe donc elle-même ce qui manque, pour que le notebook reste exécutable tel quel. Les mêmes paquets doivent aussi figurer dans `pyproject.toml`.
+Trained models and their histories are saved in `outputs/`. If a model is already there, it is reloaded instead of being retrained.
 
-### Lancer le notebook
+## Repository structure
 
-Le notebook est [notebooks/real_vs_generated.ipynb](notebooks/real_vs_generated.ipynb).
+| Path | Content |
+| --- | --- |
+| [notebooks/real-vs-generated_executed2_en.ipynb](notebooks/real-vs-generated_executed2_en.ipynb) | Executed notebook of the final run, in English |
+| [notebooks/real_vs_generated.ipynb](notebooks/real_vs_generated.ipynb) | Source notebook, in French |
+| [docs/rapport_projet_en.docx](docs/rapport_projet_en.docx) | Full project report, in English |
+| [docs/presentation_en.pptx](docs/presentation_en.pptx) | Slides, in English |
+| [docs/rapport_train1.md](docs/rapport_train1.md), [docs/rapport_train2.md](docs/rapport_train2.md) | Detailed reports of both training runs, in French |
+| [docs/cadrage.md](docs/cadrage.md) | Design decisions and their justification, in French |
+| [GLOSSARY.md](GLOSSARY.md) | Project vocabulary, in French |
 
-- **Sur Colab** : activer un GPU (Exécution → Modifier le type d'exécution), puis tout exécuter. Le dataset se télécharge avec `kagglehub`. Sur Colab gratuit (~12 Go de RAM), mettre `CACHE_DECODED_IMAGES = False` dans la section 4.
-- **Vitesse** : le goulot d'étranglement est le CPU, pas le GPU. Le notebook garde donc les images décodées en mémoire (~15 Go) et n'applique le flou et le JPEG qu'à une fenêtre autour du crop. Ces deux optimisations donnent exactement les mêmes pixels que la version lente (vérifié pixel par pixel).
-- **Sur Kaggle** : ajouter le dataset `cartografia/unbiased-tiny-genimage` au notebook (« Add Input »), activer un GPU, puis tout exécuter.
-- **Test rapide** : avec la variable d'environnement `SMOKE_TEST=1` (ou `SMOKE_TEST = True` dans la section 3), le notebook tourne en version miniature : 60 images par dossier, 1 epoch par phase, sans poids pré-entraînés. Ce mode sert uniquement à vérifier que tout s'exécute.
-- Les modèles entraînés et leurs historiques sont sauvegardés dans `outputs/`. Si un modèle y existe déjà, il est rechargé au lieu d'être réentraîné.
-- En local sous Windows, TensorFlow n'utilise pas le GPU (il faut WSL2). Les vrais entraînements se font donc sur Colab ou Kaggle.
+## References
 
-### Sections
-
-1. Installation des packages
-2. Imports
-3. Téléchargement du dataset
-4. Construction des sous-ensembles équilibrés et du split
-5. Prétraitement (pipeline `tf.data`)
-6. Construction du modèle
-7. Expérience « tous générateurs » : entraînement
-8. Expérience « générateurs mis de côté » : entraînement
-9. Évaluation et tableau comparatif
-10. Contrôles anti-triche
-11. Grad-CAM
-12. Conclusion et limites
-
----
-
-## 5. Le fil conducteur de l'oral
-
-1. **Le problème** : distinguer une photo d'une image générée, quel que soit le générateur.
-2. **Le piège** : les biais JPEG et taille de GenImage, et comment on les évite.
-3. **La méthode** : dataset débiaisé, crop natif, ResNet50 en transfer learning.
-4. **Les résultats** des deux expériences : ce qu'on perd quand le générateur est inconnu.
-5. **Les contrôles anti-triche** : la preuve que le modèle ne triche pas.
-6. **Grad-CAM** : où le modèle regarde.
-7. **Les limites et les pistes** : plusieurs crops par image en évaluation, autres backbones, jeu de test au contenu varié.
-
-Le détail des slides se fera une fois les résultats obtenus.
-
----
-
-## 6. Où trouver le détail
-
-| Fichier | Contenu |
-|---|---|
-| [docs/cadrage.md](docs/cadrage.md) | Le document de cadrage : toutes les décisions, avec un lien vers le ticket qui justifie chacune. |
-| [GLOSSARY.md](GLOSSARY.md) | Le vocabulaire du projet. |
-| [.scratch/real-vs-generated/map.md](.scratch/real-vs-generated/map.md) | La carte de planification : destination, notes, index des décisions, hors périmètre. |
-| [.scratch/real-vs-generated/issues/](.scratch/real-vs-generated/issues/) | Les 10 tickets de décision, chacun avec sa question et sa réponse. |
-| [.scratch/real-vs-generated/research/](.scratch/real-vs-generated/research/) | Les notes de recherche détaillées et sourcées. |
-
-## 7. Reste à faire
-
-- [x] Écrire le notebook : [notebooks/real_vs_generated.ipynb](notebooks/real_vs_generated.ipynb) (testé de bout en bout en mode miniature, pas encore entraîné pour de vrai).
-- [ ] Lancer les 2 entraînements sur Colab ou Kaggle.
-- [ ] Préparer les slides à partir des résultats.
-- [ ] Compléter l'équipe et l'échéance.
+- Grommelt et al., *Fake or JPEG?*, [arXiv:2403.17608](https://arxiv.org/abs/2403.17608)
+- Rajan et al., [arXiv:2410.11835](https://arxiv.org/abs/2410.11835)
+- GenImage, NeurIPS 2023
+- Dataset: [cartografia/unbiased-tiny-genimage](https://www.kaggle.com/datasets/cartografia/unbiased-tiny-genimage), CC BY-NC-SA 4.0
